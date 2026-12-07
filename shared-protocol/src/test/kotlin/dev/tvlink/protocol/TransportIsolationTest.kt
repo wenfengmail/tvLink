@@ -48,6 +48,44 @@ class TransportIsolationTest {
         try { assertEquals(-1, socket.getInputStream().read()) }
         catch (_: java.net.SocketException) { /* EOF and TCP reset both prove the pending wire ended. */ }
     }
+    // Test-only observation: EOF precedes the attempt's finally/permit release.
+    private fun awaitState(description: String, state: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+        while (!state()) {
+            if (System.nanoTime() >= deadline) fail(description)
+            Thread.yield()
+        }
+    }
+    @Suppress("UNCHECKED_CAST")
+    private fun attempts(listener: VideoListener): Set<Socket> =
+        VideoListener::class.java.getDeclaredField("attempts").apply { isAccessible = true }.get(listener) as Set<Socket>
+
+    private fun serverAttempt(listener: VideoListener, client: Socket): Socket {
+        awaitState("arrival was not admitted to a handshake slot") {
+            attempts(listener).any { it.port == client.localPort }
+        }
+        return attempts(listener).single { it.port == client.localPort }
+    }
+    private fun awaitAttemptCleanup(listener: VideoListener, attempt: Socket) {
+        val slots = VideoListener::class.java.getDeclaredField("slots").apply { isAccessible = true }
+            .get(listener) as java.util.concurrent.Semaphore
+        awaitState("rejected attempt did not release admission capacity") {
+            !attempts(listener).contains(attempt) && slots.availablePermits() >= 1
+        }
+    }
+    private fun assertListenerClosedAndAuthenticationRejected(listener: VideoListener, freshCode: ByteArray) {
+        val server = VideoListener::class.java.getDeclaredField("server").apply { isAccessible = true }
+            .get(listener) as ServerSocket
+        assertTrue("listener server must be closed", server.isClosed)
+        assertThrows(java.io.IOException::class.java) {
+            Socket().use { socket ->
+                socket.soTimeout = 1000
+                socket.connect(java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), listener.offer.port), 1000)
+                // TCP establishment may succeed across close; the original capability must not authenticate.
+                SecureLink.authenticate(socket, freshCode, true).use { fail("closed listener authenticated a new peer") }
+            }
+        }
+    }
     private class ControlPair : AutoCloseable {
         val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
         val executor = Executors.newCachedThreadPool()
@@ -123,8 +161,15 @@ class TransportIsolationTest {
             VideoListener(control.tv.sessionId, 12, { true }, { admitted.complete(it) }, { admitted.completeExceptionally(it) }).use { listener ->
                 listener.start()
                 Socket(InetAddress.getLoopbackAddress(), listener.offer.port).use { stalled ->
-                    val attacker = Socket(InetAddress.getLoopbackAddress(), listener.offer.port)
-                    assertThrows(java.io.IOException::class.java) { SecureLink.authenticate(attacker, SecureLink.newCode(), true) }
+                    serverAttempt(listener, stalled)
+                    Socket(InetAddress.getLoopbackAddress(), listener.offer.port).use { attacker ->
+                        val attempt = serverAttempt(listener, attacker)
+                        val wrongCode = SecureLink.newCode()
+                        try { assertThrows(java.io.IOException::class.java) { SecureLink.authenticate(attacker, wrongCode, true) } }
+                        finally { wrongCode.fill(0) }
+                        // Do not close/wait for stalled to yield; its own 750 ms alarm remains authoritative.
+                        awaitAttemptCleanup(listener, attempt)
+                    }
                     assertFalse(admitted.isDone)
                     val legitimate = listener.offer.connect(Socket(), InetAddress.getLoopbackAddress(), 5000)
                     legitimate.use { phone ->
@@ -145,12 +190,15 @@ class TransportIsolationTest {
             VideoListener(control.tv.sessionId, 13, { true }, { admitted.complete(it) }, { admitted.completeExceptionally(it) }).use { listener ->
                 listener.start()
                 val code = listener.offer.secretForConnection()
-                SecureLink.authenticate(Socket(InetAddress.getLoopbackAddress(), listener.offer.port), code, true).use { stale ->
+                val staleSocket = Socket(InetAddress.getLoopbackAddress(), listener.offer.port)
+                val staleAttempt = serverAttempt(listener, staleSocket)
+                SecureLink.authenticate(staleSocket, code, true).use { stale ->
                     val wrong = listener.offer.binding().copyOf().also { it[it.lastIndex] = 99 }
                     stale.write(SecureLink.Type.VIDEO_BIND, 99, wrong)
                     assertThrows(java.io.IOException::class.java) { stale.read() }
                 }
                 code.fill(0)
+                awaitAttemptCleanup(listener, staleAttempt)
                 listener.offer.connect(Socket(), InetAddress.getLoopbackAddress(), 5000).use {
                     admitted.get(2, TimeUnit.SECONDS).close()
                 }
@@ -174,13 +222,14 @@ class TransportIsolationTest {
             val current = AtomicBoolean(true)
             val accepted = AtomicBoolean()
             val listener = VideoListener(control.tv.sessionId, 15, { current.get() }, { accepted.set(true); it.close() }, {})
+            val freshCode = listener.offer.secretForConnection()
             listener.start()
-            Socket(InetAddress.getLoopbackAddress(), listener.offer.port).use { pending ->
+            try { Socket(InetAddress.getLoopbackAddress(), listener.offer.port).use { pending ->
                 current.set(false); listener.close()
                 assertRemoteClosed(pending)
                 assertFalse(accepted.get())
-                assertThrows(java.io.IOException::class.java) { Socket(InetAddress.getLoopbackAddress(), listener.offer.port) }
-            }
+                assertListenerClosedAndAuthenticationRejected(listener, freshCode)
+            } } finally { freshCode.fill(0); listener.close() }
         }
     }
 
@@ -188,16 +237,25 @@ class TransportIsolationTest {
         ControlPair().use { control ->
             val admitted = CompletableFuture<SecureLink>()
             VideoListener(control.tv.sessionId, 16, { true }, { admitted.complete(it) }, { admitted.completeExceptionally(it) }).use { listener ->
-                listener.start()
-                listener.offer.connect(Socket(), InetAddress.getLoopbackAddress(), 5000).use {
-                    admitted.get(2, TimeUnit.SECONDS).use { video ->
-                        listener.close()
-                        assertThrows(java.io.IOException::class.java) { Socket(InetAddress.getLoopbackAddress(), listener.offer.port) }
-                        control.phone.write(SecureLink.Type.PING)
-                        assertEquals(SecureLink.Type.PING, control.tv.read().type)
-                        assertNotNull(video)
+                val freshCode = listener.offer.secretForConnection()
+                try {
+                    listener.start()
+                    listener.offer.connect(Socket(), InetAddress.getLoopbackAddress(), 5000).use { phoneVideo ->
+                        admitted.get(2, TimeUnit.SECONDS).use { video ->
+                            listener.close()
+                            assertListenerClosedAndAuthenticationRejected(listener, freshCode)
+                            phoneVideo.write(SecureLink.Type.START, 16, ProbeMedia.Size(1920, 1080).encode())
+                            val start = video.read()
+                            assertEquals(SecureLink.Type.START, start.type)
+                            assertEquals(16L, start.request)
+                            assertArrayEquals(ProbeMedia.Size(1920, 1080).encode(), start.bytes)
+                            control.phone.write(SecureLink.Type.PING)
+                            assertEquals(SecureLink.Type.PING, control.tv.read().type)
+                            control.tv.write(SecureLink.Type.PING)
+                            assertEquals(SecureLink.Type.PING, control.phone.read().type)
+                        }
                     }
-                }
+                } finally { freshCode.fill(0) }
             }
         }
     }
