@@ -10,6 +10,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -45,6 +46,21 @@ class MediaRebindSocketTest {
     private fun key(peer: SecureLink, direction: String): ByteArray {
         val cipher = SecureLink::class.java.getDeclaredField(direction).apply { isAccessible = true }.get(peer)
         return (cipher.javaClass.getDeclaredField("secret").apply { isAccessible = true }.get(cipher) as javax.crypto.spec.SecretKeySpec).encoded
+    }
+
+    /** EOF precedes authenticate's finally cleanup; observe cleanup before opening another attempt. */
+    private fun awaitRejectedAttemptsReleased(listener: VideoListener) {
+        val slots = VideoListener::class.java.getDeclaredField("slots").apply { isAccessible = true }
+            .get(listener) as Semaphore
+        val attempts = VideoListener::class.java.getDeclaredField("attempts").apply { isAccessible = true }
+            .get(listener) as Set<*>
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+        while (slots.availablePermits() != 2 || attempts.isNotEmpty()) {
+            if (System.nanoTime() >= deadline) {
+                fail("rejected attempts not fully released within 1s: permits=${slots.availablePermits()} attempts=${attempts.size}")
+            }
+            Thread.yield()
+        }
     }
 
     @Test(timeout = 15000) fun `EOF fresh rebind has real config IDR current firstframe and rejects old capability BitsUT`() {
@@ -90,6 +106,7 @@ class MediaRebindSocketTest {
                             attacker.write(SecureLink.Type.VIDEO_BIND, 19, oldToken.encode())
                             assertThrows(java.io.IOException::class.java) { attacker.read() }
                         }
+                        awaitRejectedAttemptsReleased(fresh)
                         assertFalse(accepted.isDone)
                         pair.tv.write(SecureLink.Type.MEDIA_REBIND_OFFER, 19, fresh.offer.encode())
                         val offerRecord = pair.phone.read()
@@ -241,6 +258,7 @@ class MediaRebindSocketTest {
                             { freshAccepted.completeExceptionally(it) }, token.generation, token.cause).use { fresh ->
                             fresh.start()
                             assertThrows(java.io.IOException::class.java) { SecureLink.authenticate(Socket(loopback, fresh.offer.port), oldCap, true) }
+                            awaitRejectedAttemptsReleased(fresh)
                             pair.tv.write(SecureLink.Type.MEDIA_REBIND_OFFER, 19, fresh.offer.encode())
                             val offer = VideoOffer.parseRebind(pair.phone.read().bytes, token.session, 19)
                             try {
@@ -299,6 +317,7 @@ class MediaRebindSocketTest {
                         peer.write(SecureLink.Type.VIDEO_BIND, wrong.request, wrong.encode())
                         assertThrows(java.io.IOException::class.java) { peer.read() }
                     }
+                    awaitRejectedAttemptsReleased(listener)
                     assertFalse(accepted.isDone)
                 }
                 VideoOffer.parseRebind(bytes, token.session, 19).let { offer ->
