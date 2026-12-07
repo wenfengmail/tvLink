@@ -37,9 +37,11 @@ APK 位于各模块 `build/outputs/apk/debug/`。Debug JNI 从项目 C 源码编
 
 ## 自动构建状态
 
-Actions 配置对所有分支的每次 push、pull request 以及手动触发执行四模块单测和三个 Debug APK 构建。成功运行后，可在 Actions 对应运行的 Artifacts 下载三个 APK；测试报告单独保存。流水线失败不会自动发布应用。
+包含此工作流的分支每次 push，以及 pull request 和手动触发，均执行四模块单测和三个 Debug APK 构建。成功运行后，可在 Actions 对应运行的 Artifacts 下载三个 APK；测试报告单独保存。流水线失败不会自动发布应用。
 
-历史门禁测试使用公开合成回执和真实 SHA-256 校验，正式诊断入口保留原固定摘要与拒绝条件。四模块单测和三个 Debug APK 已在本地通过；干净公开 checkout 与 GitHub Actions 实际运行仍待独立验证。私有现场报告不公开。
+当前源码和工作流位于 `feature/tvlink-mvp`，未合并 `main`。查看源码时请选择此分支；仅含初始化 README 的 `main` 尚无构建工作流。构建结果以 Actions 对应提交的实际运行状态为准，不能用本地构建结果代替云端结果。
+
+历史门禁测试使用公开合成回执和真实 SHA-256 校验，正式诊断入口保留原固定摘要与拒绝条件。四模块单测和三个 Debug APK 已在不含私有现场报告的干净源码目录中独立验证；私有现场报告不公开。
 
 ## 支持边界
 
