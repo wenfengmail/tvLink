@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">tvLink 手机诊断</string>
+    <string name="shizuku_intro">首次使用需由你手动授权。点击下方按钮，再在 Shizuku 系统授权弹窗中允许。本应用不会自动授权。</string>
+    <string name="shizuku_request">申请 Shizuku 授权</string>
+    <string name="shizuku_refresh">刷新授权状态</string>
+    <string name="shizuku_offline">服务未连接，请先在 Shizuku 中启动服务。</string>
+    <string name="shizuku_unsupported_version">Shizuku 版本不支持本次诊断。</string>
+    <string name="shizuku_not_authorized">尚未授权。如果没有弹窗，请打开 Shizuku 的「已授权的应用」检查 tvLink 手机诊断后返回刷新。</string>
+    <string name="shizuku_authorized_shell">已授权；授权和 UID 不代表第三方独立显示或目标输入可用。</string>
+    <string name="shizuku_unsupported_uid">当前服务不是预期的 shell UID，未运行特权服务诊断。</string>
+    <string name="shizuku_state">Shizuku：%1$s</string>
+    <string name="shizuku_user_service_uid">UserService UID：%1$s</string>
+    <string name="shizuku_uid_unknown">未观测</string>
+    <string name="owned_display_run">运行普通应用私有显示探针</string>
+    <string name="owned_display_scope">仅在普通 App 进程创建私有显示并启动本应用标记页；不验证 Shizuku 特权目标显示、第三方采集、定向输入或投屏。</string>
+</resources>

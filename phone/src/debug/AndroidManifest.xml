@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application>
+        <activity android:name="dev.tvlink.diagnostics.WiredBytesActivity" android:exported="true"
+            android:launchMode="singleTask" android:taskAffinity="dev.tvlink.phone.wiredbytes" android:label="tvLink Debug 有线字节">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".LifecycleMarkerActivity" android:exported="true" android:permission="android.permission.DUMP"
+            android:launchMode="standard" android:taskAffinity="dev.tvlink.phone.lifecycle.marker" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar.Fullscreen" />
+        <activity android:name=".LifecycleProbeActivity" android:exported="true" android:permission="android.permission.DUMP"
+            android:launchMode="singleTop" android:taskAffinity="dev.tvlink.phone.lifecycle.control" android:excludeFromRecents="true" />
+    </application>
+</manifest>

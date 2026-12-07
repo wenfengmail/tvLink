@@ -1,0 +1,53 @@
+name: Android Debug build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
+      - name: Install Android build packages
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.3.13750724' 'cmake;3.22.1'
+      - name: Test and build all Debug applications
+        run: bash scripts/ci-build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tvLink-phone-debug
+          path: phone/build/outputs/apk/debug/phone-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tvLink-receiver-debug
+          path: tv-receiver/build/outputs/apk/debug/tv-receiver-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tvLink-test-source-debug
+          path: test-source/build/outputs/apk/debug/test-source-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-test-reports
+          path: |
+            shared-protocol/build/test-results/test/*.xml
+            shared-protocol/build/reports/tests/test/**
+            phone/build/test-results/testDebugUnitTest/*.xml
+            phone/build/reports/tests/testDebugUnitTest/**
+            tv-receiver/build/test-results/testDebugUnitTest/*.xml
+            tv-receiver/build/reports/tests/testDebugUnitTest/**
+            test-source/build/test-results/testDebugUnitTest/*.xml
+            test-source/build/reports/tests/testDebugUnitTest/**
