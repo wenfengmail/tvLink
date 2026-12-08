@@ -21,6 +21,10 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.BaseAdapter
+import android.widget.ImageView
+import android.widget.ListView
+import android.view.ViewGroup
 import dev.tvlink.diagnostics.SessionDebug
 import dev.tvlink.protocol.Control
 import dev.tvlink.protocol.ProbeUiState
@@ -52,40 +56,60 @@ class PhoneProbeActivity : Activity() {
     private var selection: AppCard? = null
     private var selectionEligible = false
     private var bound = false
-    private var serviceGeneration = 0L
+    @Volatile private var serviceGeneration = 0L
+    private val reconnect = SourceAppOpsReconnectOncePolicy()
+    private val recoveryHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var service: ServiceConnection? = null
+    private var serviceBinder: IBinder? = null
+    private var serviceDeath: IBinder.DeathRecipient? = null
     private var debug: SessionDebug? = null
     private var debugTokenRejected = false
-    private var destroyed = false
+    @Volatile private var destroyed = false
     private val owner = Binder()
     private val args by lazy { Shizuku.UserServiceArgs(ComponentName(this, ShellDiagnostics::class.java))
         .version(if (BuildConfig.DEBUG) 10 else 8).tag("probe001").processNameSuffix("target").daemon(false) }
     private val received = Shizuku.OnBinderReceivedListener { bind() }
     private val dead = Shizuku.OnBinderDeadListener { runOnUiThread {
-        session?.close()
-        serviceGeneration++
-        shell = null
-        selectionEligible = false
-        bound = false
-        if (!destroyed) { status.text = "Shizuku 已断开"; updateButtons() }
+        serviceLost(serviceGeneration)
     } }
     private val permission = Shizuku.OnRequestPermissionResultListener { _, _ -> bind() }
-    private val service = object : ServiceConnection {
+    private fun connection(generation: Long, recovery: Boolean, expectedRecord: String? = null) = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            if (destroyed || generation != serviceGeneration ||
+                (recovery && !reconnect.accepts(generation, android.os.SystemClock.elapsedRealtime(), shellAuthorized()))) return
             val remote = IShellDiagnostics.Stub.asInterface(binder)
-            val generation = ++serviceGeneration
+            if (serviceBinder != null) return
+            serviceBinder = binder
+            val death = IBinder.DeathRecipient { runOnUiThread { serviceLost(generation) } }
+            serviceDeath = death
+            if (runCatching { binder.linkToDeath(death, 0) }.isFailure) { serviceLost(generation); return }
             Thread({
                 val result = runCatching {
-                    val uid = remote.runtimeUid()
-                    check(uid == 2000) { "UserService UID=$uid" }
-                    remote.probeRuntime(owner)
+                    check(!destroyed && generation == serviceGeneration && shellAuthorized())
+                    if (recovery) {
+                        check(reconnect.recoverBeforeReady(generation, { android.os.SystemClock.elapsedRealtime() },
+                            { !destroyed && generation == serviceGeneration && shellAuthorized() },
+                            { remote.runtimeUid() },
+                            { SourceAppOpsPhoneJournal.recoverPending(this@PhoneProbeActivity,remote,expectedRecord) })) { "SOURCE_APPOPS_RECOVERY_PENDING" }
+                        "SOURCE_APPOPS_RESTORED_NO_MEDIA_LAUNCH"
+                    } else {
+                        val uid = remote.runtimeUid()
+                        check(uid == 2000) { "UserService UID=$uid" }
+                        check(!destroyed && generation == serviceGeneration && shellAuthorized())
+                        check(SourceAppOpsPhoneJournal.recoverPending(this@PhoneProbeActivity,remote)) { "SOURCE_APPOPS_RECOVERY_PENDING" }
+                        remote.probeRuntime(owner)
+                    }
                 }
                 runOnUiThread {
                     if (destroyed || generation != serviceGeneration || !binder.isBinderAlive ||
-                        !Shizuku.pingBinder() || session != null) return@runOnUiThread
+                        !shellAuthorized() || session != null) return@runOnUiThread
+                    if (recovery && !reconnect.complete(generation, android.os.SystemClock.elapsedRealtime(), shellAuthorized(), result.isSuccess)) {
+                        status.text = "SOURCE_APPOPS_RECOVERY_PENDING"; updateButtons(); return@runOnUiThread
+                    }
                     result.onSuccess {
                         shell = remote
                         Log.i("TvLinkProbe", "userService runtime ready $it")
-                        status.text = if(product) "已连接电视，请选择手机应用。" else "Shell 独立 Display 预检完成。请选择非私密测试应用。"
+                        status.text = if(recovery) "源 AppOps 已恢复；未重启投屏，请重新配对。" else if(product) "已连接电视，请选择手机应用。" else "Shell 独立 Display 预检完成。请选择非私密测试应用。"
                     }.onFailure {
                         Log.w("TvLinkProbe", "userService runtime failed ${it.javaClass.simpleName}: ${it.message}")
                         status.text = "Shell 独立 Display 预检失败：${it.message}"
@@ -94,7 +118,70 @@ class PhoneProbeActivity : Activity() {
                 }
             }, "tvlink-shell-probe").start()
         }
-        override fun onServiceDisconnected(name: ComponentName) { dead.onBinderDead() }
+        override fun onServiceDisconnected(name: ComponentName) { serviceLost(generation) }
+        override fun onBindingDied(name: ComponentName) { serviceLost(generation) }
+        override fun onNullBinding(name: ComponentName) { serviceLost(generation) }
+    }
+
+    private fun detachService(unbind: Boolean = true): ServiceConnection? {
+        val old = service
+        serviceDeath?.let { death -> serviceBinder?.let { runCatching { it.unlinkToDeath(death, 0) } } }
+        serviceBinder = null; serviceDeath = null
+        service = null; bound = false
+        if (unbind) old?.let { runCatching { Shizuku.unbindUserService(args, it, false) } }
+        return old
+    }
+
+    private fun serviceLost(generation: Long) {
+        if (destroyed || generation != serviceGeneration) return
+        val next = ++serviceGeneration
+        shell = null; selectionEligible = false; touch = null
+        if (reconnect.pending) reconnect.cancel()
+        val pendingRecord = SourceAppOpsPhoneJournal.validPendingRecord(this)
+        val recover = reconnect.begin(next, android.os.SystemClock.elapsedRealtime(), shellAuthorized(), pendingRecord != null)
+        val old = detachService(unbind = !recover)
+        if (recover) {
+            val closing = session
+            closing?.let { uiState.disconnect(it) }
+            session = null
+            closing?.let { Thread({ it.close() }, "tvlink-recovery-close").start() }
+        } else session?.close()
+        status.text = if(pendingRecord != null) "SOURCE_APPOPS_RECOVERY_PENDING_SHELL_DISCONNECTED" else "Shizuku 已断开"
+        updateButtons()
+        if (!recover) return
+        recoveryHandler.postDelayed({
+            if (!destroyed && next == serviceGeneration && reconnect.pending) {
+                reconnect.cancel(); ++serviceGeneration
+                val expired = detachService(unbind = false)
+                expired?.let { Thread({ runCatching { Shizuku.unbindUserService(args, it, false) } }, "tvlink-recovery-detach").start() }
+                status.text = "SOURCE_APPOPS_RECOVERY_PENDING_TIMEOUT"; updateButtons()
+            }
+        }, 8000)
+        bindRecovery(next, old, checkNotNull(pendingRecord))
+    }
+
+    private fun bindRecovery(generation: Long, old: ServiceConnection?, expectedRecord: String) {
+        if (!reconnect.accepts(generation, android.os.SystemClock.elapsedRealtime(), shellAuthorized())) return
+        val current = connection(generation, true, expectedRecord)
+        service = current; bound = true
+        Thread({
+            old?.let { runCatching { Shizuku.unbindUserService(args, it, false) } }
+            if (destroyed || generation != serviceGeneration ||
+                !reconnect.accepts(generation, android.os.SystemClock.elapsedRealtime(), shellAuthorized())) return@Thread
+            runCatching {
+                Shizuku.bindUserService(args, current)
+                if (destroyed || generation != serviceGeneration || !shellAuthorized()) {
+                    Shizuku.unbindUserService(args, current, false)
+                }
+            }.onFailure {
+                runOnUiThread {
+                    if (destroyed || generation != serviceGeneration) return@runOnUiThread
+                    reconnect.cancel(); ++serviceGeneration; detachService(unbind = false)
+                    status.text = "SOURCE_APPOPS_RECOVERY_PENDING_BIND_FAILED"
+                }
+                runCatching { Shizuku.unbindUserService(args, current, false) }
+            }
+        }, "tvlink-source-recovery-bind").start()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -213,10 +300,12 @@ class PhoneProbeActivity : Activity() {
         Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED && Shizuku.getUid() == 2000 }.getOrDefault(false)
 
     private fun bind() {
-        if (destroyed || bound || !Shizuku.pingBinder()) return
+        if (destroyed || bound || reconnect.wasAttempted() || !Shizuku.pingBinder()) return
         if (!shellAuthorized()) { status.text = "需要用户主动授权 Shizuku，非 Shell 模式不支持"; return }
         bound = true
-        runCatching { Shizuku.bindUserService(args, service) }.onFailure {
+        val current = connection(++serviceGeneration, false)
+        service = current
+        runCatching { Shizuku.bindUserService(args, current) }.onFailure {
             bound = false
             status.text = "UserService 绑定失败：${it.javaClass.simpleName}"
         }
@@ -240,13 +329,71 @@ class PhoneProbeActivity : Activity() {
     private fun selectApp(nativeSource: Boolean = false) {
         if (nativeSource && (!BuildConfig.DEBUG || !product)) return
         val filter = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = packageManager.queryIntentActivities(filter, 0)
-            .filter { if (nativeSource) it.activityInfo.packageName == DebugSourcePolicy.PACKAGE &&
-                it.activityInfo.name == DebugSourcePolicy.ACTIVITY else packageManager.resolveSessionLaunch(it.activityInfo) != null }
-            .sortedBy { it.loadLabel(packageManager).toString() }
+        val enumerated = packageManager.queryIntentActivities(filter, 0)
+        val candidates = if (nativeSource) emptyList() else AppCatalogPolicy.rows(enumerated.map {
+            AppCatalogPolicy.Candidate(it.activityInfo.sessionTaskEntry(), it.loadLabel(packageManager).toString(),
+                packageManager.explainSessionLaunch(it.activityInfo))
+        })
+        val apps = if (nativeSource) enumerated.filter { it.activityInfo.packageName == DebugSourcePolicy.PACKAGE &&
+            it.activityInfo.name == DebugSourcePolicy.ACTIVITY } else candidates.map { row ->
+                enumerated.first { it.activityInfo.packageName == row.entry.packageName && it.activityInfo.name == row.entry.name }
+            }
         if (nativeSource && apps.size != 1) { status.text = "未找到唯一项目测源入口，请由 Main 核验候选安装。"; return }
-        AlertDialog.Builder(this).setTitle(if(nativeSource) "原生1080p60链路测试源（不计第三方验收）" else if(product) "选择手机应用" else "仅选择公开测试场景；不要选择私人、账号或受保护内容")
-            .setItems(apps.map { it.loadLabel(packageManager).toString() }.toTypedArray()) { _, index ->
+        if (apps.isEmpty()) { AlertDialog.Builder(this).setMessage(AppCatalogPolicy.EMPTY_TEXT).setPositiveButton("知道了", null).show(); return }
+        val list = ListView(this).apply {
+            contentDescription = "手机真实应用目录"
+            adapter = object : BaseAdapter() {
+                override fun getCount() = apps.size
+                override fun getItem(position: Int) = apps[position]
+                override fun getItemId(position: Int) = position.toLong()
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View =
+                    LinearLayout(this@PhoneProbeActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(24, 16, 24, 16)
+                        val app = apps[position]
+                        val label = app.loadLabel(packageManager).toString()
+                        tag = ComponentName(app.activityInfo.packageName, app.activityInfo.name).flattenToString()
+                        contentDescription = app.activityInfo.packageName + ": " + label +
+                            if (nativeSource) "" else ": " + candidates[position].explanation.text
+                        addView(ImageView(this@PhoneProbeActivity).apply {
+                            setImageDrawable(app.loadIcon(packageManager)); scaleType = ImageView.ScaleType.FIT_CENTER
+                        }, LinearLayout.LayoutParams(64, 64))
+                        addView(LinearLayout(this@PhoneProbeActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(TextView(this@PhoneProbeActivity).apply { text = label; textSize = 17f })
+                            addView(TextView(this@PhoneProbeActivity).apply {
+                                text = if (nativeSource) "项目签名测源，需专用资格检查" else candidates[position].explanation.text
+                                textSize = 13f
+                            })
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        // 真正可点击的行仍统一进入 ListView 的安全选择回调。
+                        setOnClickListener { row -> (parent as? ListView)?.performItemClick(row, position, getItemId(position)) }
+                    }
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(if(nativeSource) "原生1080p60链路测试源（不计第三方验收）" else if(product) "选择手机应用" else "仅选择公开测试场景；不要选择私人、账号或受保护内容")
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                if (!nativeSource) addView(TextView(this@PhoneProbeActivity).apply { text = AppCatalogPolicy.VISIBILITY_NOTE })
+                addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55).toInt()))
+            }).setNegativeButton("取消", null).create()
+        list.setOnItemClickListener { _, _, index, _ ->
+                if (!nativeSource) {
+                    if (candidates[index].explanation.launch == null) {
+                        AlertDialog.Builder(this).setMessage(candidates[index].explanation.text)
+                            .setPositiveButton("知道了", null).show()
+                        return@setOnItemClickListener
+                    }
+                    // Re-read current metadata; a cached catalog never grants launch authority.
+                    val current = runCatching { packageManager.getActivityInfo(ComponentName(candidates[index].entry.packageName,
+                        candidates[index].entry.name), 0) }.getOrNull()
+                    val explanation = current?.let { packageManager.explainSessionLaunch(it) }
+                    if (explanation?.launch == null) {
+                        AlertDialog.Builder(this).setMessage(explanation?.text ?: "入口已不可见、停用或被移除，请重新打开目录。")
+                            .setPositiveButton("知道了", null).show()
+                        return@setOnItemClickListener
+                    }
+                }
                 val app = apps[index]
                 val name = if (nativeSource) "原生1080p60链路测试源" else app.loadLabel(packageManager).toString().take(80)
                 val icon = app.loadIcon(packageManager)
@@ -256,7 +403,9 @@ class PhoneProbeActivity : Activity() {
                 val bytes = ByteArrayOutputStream().use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out); out.toByteArray() }
                 bitmap.recycle()
                 val selected = AppCard(ComponentName(app.activityInfo.packageName, app.activityInfo.name).flattenToString(), name, bytes, nativeSource)
-                val remote = shell ?: return@setItems
+                val remote = shell ?: return@setOnItemClickListener
+                if (session != null) return@setOnItemClickListener
+                dialog.dismiss()
                 selection = selected
                 selectionEligible = false
                 pick.text = "目标：$name"
@@ -273,7 +422,8 @@ class PhoneProbeActivity : Activity() {
                         if(product && eligible && paired != null) startSession(remote,selected,"",ByteArray(16))
                     }
                 }, "tvlink-target-eligibility").start()
-            }.show()
+            }
+        dialog.show()
     }
 
     private fun startSession(remote: IShellDiagnostics, app: AppCard, address: String, code: ByteArray) {
@@ -293,7 +443,7 @@ class PhoneProbeActivity : Activity() {
                 if (!destroyed) {
                     status.text = reason ?: "已断开。可重新配对。"
                     updateButtons()
-                    if(product || endClosing) finish()
+                    if((product || endClosing) && !reconnect.pending) finish()
                 }
             }
         } }, context = applicationContext, debug = evidence, authorized = ::shellAuthorized, paired = paired, nativeSource = app.nativeSource, audioEnabled = product && intent.getBooleanExtra("tvlink_media_audio",false), debugAudioFixture = BuildConfig.DEBUG && intent.getBooleanExtra("tvlink_debug_audio_fixture",false))
@@ -339,13 +489,18 @@ class PhoneProbeActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
+        reconnect.cancel(); ++serviceGeneration
+        recoveryHandler.removeCallbacksAndMessages(null)
         pendingHeartbeat.shutdownNow()
         session?.close(); paired?.link?.close();paired=null
         Shizuku.removeBinderReceivedListener(received)
         debug?.end("activity_destroyed")
         Shizuku.removeBinderDeadListener(dead)
         Shizuku.removeRequestPermissionResultListener(permission)
-        if (bound) runCatching { Shizuku.unbindUserService(args, service, true) }
+        if (bound) service?.let { current ->
+            if (reconnect.wasAttempted()) Thread({ runCatching { Shizuku.unbindUserService(args, current, true) } }, "tvlink-recovery-destroy").start()
+            else runCatching { Shizuku.unbindUserService(args, current, true) }
+        }
         super.onDestroy()
     }
 }

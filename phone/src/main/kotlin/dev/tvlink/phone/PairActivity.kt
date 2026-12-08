@@ -38,6 +38,12 @@ class PairActivity : ComponentActivity() {
             Log.i("TvLinkAudio","stage=10 mediaRequested=${if(mediaAudio) 1 else 0} fixtureExplicit=${if(BuildConfig.DEBUG && audioFixture) 1 else 0}")
             val next = Intent(this, PhoneProbeActivity::class.java).putExtra("tvlink_media_audio",mediaAudio).putExtra("tvlink_debug_audio_fixture",BuildConfig.DEBUG && audioFixture)
             if (token != null) {
+                next.putExtra(dev.tvlink.diagnostics.SessionDebug.SOURCE_AUDIO_SESSION_EXTRA,
+                    intent.getBooleanExtra(dev.tvlink.diagnostics.SessionDebug.SOURCE_AUDIO_SESSION_EXTRA,false))
+                next.putExtra(dev.tvlink.diagnostics.SessionDebug.SOURCE_APPOPS_PROBE_EXTRA,
+                    intent.getBooleanExtra(dev.tvlink.diagnostics.SessionDebug.SOURCE_APPOPS_PROBE_EXTRA,false))
+                next.putExtra(dev.tvlink.diagnostics.SessionDebug.LOCAL_SUPPRESSION_PROBE_EXTRA,
+                    intent.getBooleanExtra(dev.tvlink.diagnostics.SessionDebug.LOCAL_SUPPRESSION_PROBE_EXTRA, false))
                 next.putExtra(dev.tvlink.diagnostics.SessionDebug.EXTRA, token)
                 next.putExtra(dev.tvlink.diagnostics.SessionDebug.AUDIO_TCP_EXTRA,intent.getBooleanExtra(dev.tvlink.diagnostics.SessionDebug.AUDIO_TCP_EXTRA,false))
                 next.putExtra(dev.tvlink.diagnostics.SessionDebug.AUDIO_UDP_EXTRA,intent.getBooleanExtra(dev.tvlink.diagnostics.SessionDebug.AUDIO_UDP_EXTRA,false))

@@ -208,7 +208,14 @@ internal class PhoneProbeSession(
                                     { audioCurrent(run,token) && run.audio.get()===audio },
                                     { text -> if(audioCurrent(run,token) && run.audio.get()===audio) emitAudio(run, Event.Audio(run.id,token.generation,text)) }, debug?.observeAudio(run.id,token.generation),
                                     { peer -> debug?.observeAuthenticatedAudio(peer,token.session,token.request,token.generation,run.id,run.rebind.binding.generation,audioCurrent(run,token)) },
-                                    udpEnabled=dev.tvlink.protocol.UdpAudioTransport.enabled(debug?.audioUdp==true,udpOffer,audioCurrent(run,token),token.generation),debugTransport=debug?.audioUdp==true)
+                                    udpEnabled=dev.tvlink.protocol.UdpAudioTransport.enabled(debug?.audioUdp==true,udpOffer,audioCurrent(run,token),token.generation),debugTransport=debug?.audioUdp==true,
+                                    localSuppressionProbe=LocalSuppressionProbePolicy.admit(LocalSuppressionProbePolicy.Admission(
+                                        BuildConfig.DEBUG, debug?.localSuppressionProbe==true, debug!=null, paired!=null,
+                                        authorized(), audioEnabled, !aacOffer && !udpOffer && debug?.audioUdp!=true && debug?.audioAac!=true, audioCurrent(run,token))),
+                                    sourceAppOpsContext=context?.takeIf { SourceAppOpsRuntimeLease.optIn(BuildConfig.DEBUG,
+                                        SourceAudioSessionPolicy.flags(debug?.sourceAppOpsProbe==true, debug?.sourceAudioSession==true), nativeSource, debugAudioFixture, audioEnabled, paired!=null,
+                                        authorized(), audioCurrent(run,token), !aacOffer && !udpOffer && debug?.audioUdp!=true && debug?.audioAac!=true) },
+                                    sourceAudioSession=debug?.sourceAudioSession==true)
                                 synchronized(run) {
                                     if(audioCurrent(run,token) && run.audio.compareAndSet(null,audio)) { previousAudio=audio;run.pendingAudioOffer.compareAndSet(offer,null);audio.start();transferred=true }
                                     else audio.discardUnstarted()
@@ -581,11 +588,14 @@ internal class PhoneProbeSession(
             encoder.configure(requestedFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val input = encoder.createInputSurface().also { surface = it }
             check(!nativeSource || (BuildConfig.DEBUG && component == DebugSourcePolicy.COMPONENT && diagnosticLoopbackPort == null))
-            val gpuEnabled = BuildConfig.DEBUG && debug?.captureGpu == true && paired != null && diagnosticLoopbackPort == null
+            val capturePath = CapturePathPolicy.select(BuildConfig.DEBUG, debug?.captureGpu == true,
+                paired != null, diagnosticLoopbackPort != null, context != null, authorized(), nativeSource)
+            val gpuEnabled = capturePath.gpu
             if (gpuEnabled) run.gpuLive = GpuOwnerSnapshot(if (nativeSource) 100_000_000L else 1_000_000_000L)
             val captureSurface = if (gpuEnabled) NativeSourceGpuCapture(checkNotNull(context).filesDir, run.id, input,
                 current = { current(run) && authorized() && run.owner.isBinderAlive },
                 sourceLive = { run.gpuLive.live(System.nanoTime()) }, nativeSource = nativeSource,
+                diagnostics = capturePath.diagnostics,
                 onFailure = { stopTarget(run, "GPU_CAPTURE_FAILURE", it) }).also { run.gpu = it }.awaitCapture() else input
             val info = MediaCodec.BufferInfo()
             var configSent = false

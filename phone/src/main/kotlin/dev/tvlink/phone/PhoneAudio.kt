@@ -18,13 +18,15 @@ import java.util.concurrent.atomic.AtomicReference
 internal class PhoneAudio(private val shell: IShellDiagnostics, private val owner: IBinder,
     private val offer: AudioOffer, private val address: InetAddress, private val current: () -> Boolean,
     private val state: (String) -> Unit, private val evidence: dev.tvlink.diagnostics.AudioNumericJournal? = null,
-    private val observerFactory: ((SecureLink) -> dev.tvlink.diagnostics.SessionVideoTcpObserver?)? = null, private val udpEnabled: Boolean = false, private val debugTransport: Boolean = false) : PhoneAudioWorker {
+    private val observerFactory: ((SecureLink) -> dev.tvlink.diagnostics.SessionVideoTcpObserver?)? = null, private val udpEnabled: Boolean = false, private val debugTransport: Boolean = false,
+    private val localSuppressionProbe: Boolean = false, private val sourceAppOpsContext: android.content.Context? = null,
+    private val sourceAudioSession: Boolean = false) : PhoneAudioWorker {
     private val incarnation=android.os.Binder()
     private val cleanupOk=AtomicBoolean(true)
     override fun closeAndAwait(): Boolean {
         close()
         val deadline=System.nanoTime()+2_000_000_000L
-        for(t in listOf(worker,reader,controlWatcher)) {
+        for(t in listOf(worker,reader,controlWatcher,classificationWorker,sourceAppOpsWorker)) {
             val remaining=(deadline-System.nanoTime())/1_000_000L
             if(remaining<=0 || !dev.tvlink.protocol.MediaThreadHandoff.stopped(t,remaining.coerceAtMost(2000),2000)) return false
         }
@@ -49,6 +51,103 @@ internal class PhoneAudio(private val shell: IShellDiagnostics, private val owne
     private var reader: Thread?=null
     private var worker: Thread?=null
     private var controlWatcher: Thread?=null
+    private val classificationOnce = if(BuildConfig.DEBUG && localSuppressionProbe && !udpEnabled && !debugTransport) AudioClassificationOnce() else null
+    @Volatile private var classificationWorker: Thread?=null
+    @Volatile private var sourceAppOpsWorker: Thread?=null
+    @Volatile private var sourceAppOpsJournal: SourceAppOpsPhoneJournal?=null
+    private val sourceAppOpsOnce=SourceAppOpsTriggerOnce()
+    @Volatile private var sourceAppOpsStatus="PRE"
+    @Volatile private var sourceSentAt=0L
+    private fun sourceAppOpsAfterSent(sent: Long, nonzero: Long) {
+        val context=sourceAppOpsContext ?: return
+        synchronized(sourceAppOpsOnce) {
+            if(!sourceAppOpsOnce.claim(sent,nonzero,true,!ended.get(),current())) return
+            val candidate=Thread({
+                var journal: SourceAppOpsPhoneJournal?=null
+                try {
+                    val activeJournal=synchronized(sourceAppOpsOnce) {
+                        if(!current() || ended.get()) return@Thread
+                        SourceAppOpsPhoneJournal(context,shell,sourceAudioSession).also { journal=it;sourceAppOpsJournal=it }
+                    }
+                    Log.i("TvLinkAudio","sourceAppOpsPhase=PRE sent=$sent nonzero=$nonzero notAudibleProof=true")
+                    if(!current() || ended.get()) return@Thread
+                    sourceAppOpsStatus=if(sourceAudioSession) shell.applySourceAudioSession(owner,incarnation,offer.request,offer.generation,sent,nonzero,activeJournal)
+                        else shell.applySourceAppOps(owner,incarnation,offer.request,offer.generation,true,sent,nonzero,activeJournal)
+                    Log.i("TvLinkAudio","sourceAppOps=$sourceAppOpsStatus baselineSent=$sent baselineNonzero=$nonzero notAudibleProof=true")
+                    if(!current() || ended.get()) cleanupOk.compareAndSet(true,activeJournal.recoverNow())
+                    if(sourceAudioSession && sourceAppOpsStatus=="APPLIED_CAPTURE_EFFECT_UNVERIFIED") {
+                        var sequence=0L
+                        var firstDispatchFailure=false
+                        var dispatchPhase="wait"
+                        try {
+                            while(!ended.get() && current()) {
+                                dispatchPhase="wait"
+                                Thread.sleep(2000)
+                                dispatchPhase="dispatch_guard"
+                                var endedValue=-1;var currentValue=-1;var linkValue=-1;var sentDelta=-1L
+                                if(ended.get().also { endedValue=if(it) 1 else 0 } ||
+                                    (!current()).also { currentValue=if(it) 0 else 1 } ||
+                                    (link.get()==null).also { linkValue=if(it) 0 else 1 } ||
+                                    (android.os.SystemClock.elapsedRealtime()-sourceSentAt).also { sentDelta=it }>2000) {
+                                    if(BuildConfig.DEBUG && !activeJournal.firstRenewFailure) {
+                                        firstDispatchFailure=true
+                                        Log.i("TvLinkAudio","FIRST_RENEW_RESULT side=phone phase=dispatch_guard seq=${sequence+1} ended=$endedValue current=$currentValue linkPresent=$linkValue sentDelta=$sentDelta phoneCalled=false")
+                                    }
+                                    break
+                                }
+                                dispatchPhase="shell_binder"
+                                if(!shell.renewSourceAudioSession(owner,incarnation,offer.request,offer.generation,++sequence)) break
+                                Log.i("TvLinkAudio","sourceAudioSession=RENEWED sequence=$sequence effectUnverified=true")
+                            }
+                        } catch(e: Exception) {
+                            if(BuildConfig.DEBUG && !firstDispatchFailure && !activeJournal.firstRenewFailure)
+                                Log.i("TvLinkAudio","FIRST_RENEW_RESULT side=phone phase=$dispatchPhase seq=$sequence errorClass=${e.javaClass.simpleName}")
+                            throw e
+                        } finally { if(!activeJournal.recoverNow()) cleanupOk.set(false) }
+                    }
+                } catch(_: Exception) {
+                    sourceAppOpsStatus="RECOVERY_PENDING_API_UNKNOWN"
+                    if(sourceAudioSession) {
+                        Thread.interrupted()
+                        journal?.let { if(!it.recoverNow()) cleanupOk.set(false) }
+                        sourceAppOpsStatus=journal?.status ?: sourceAppOpsStatus
+                    }
+                    Log.w("TvLinkAudio","sourceAppOps=$sourceAppOpsStatus")
+                }
+                finally {
+                    Thread.interrupted() // Our close interrupt must not skip cleanup acknowledgement.
+                    try {
+                        if(ended.get()) journal?.let {
+                            if(!runCatching { it.closeAndAwait() }.getOrDefault(false)) cleanupOk.set(false)
+                        }
+                    } finally { workerExited() }
+                }
+            },"tvlink-audio-debug-source-appops")
+            workers.incrementAndGet()
+            sourceAppOpsWorker=candidate
+            try { candidate.start() } catch(_: Exception) { workerExited();sourceAppOpsWorker=null }
+        }
+    }
+    private fun classifyAfterSent(sent: Long) {
+        val gate = classificationOnce ?: return
+        synchronized(gate) {
+            if(!gate.claim(sent, !ended.get(), current())) return
+            workers.incrementAndGet()
+            classificationWorker = Thread({
+                try {
+                    if(!ended.get() && current()) {
+                        val result = runCatching { shell.observeLocalSuppressionCapability(owner, incarnation) }
+                            .getOrElse { AudioClassification.Summary().apply { complete=false }.render(false,null) }
+                        if(!ended.get() && current()) Log.i("TvLinkAudio", "localSuppressionProbe=$result observedAtPhase=after_100_sent targetLocalSuppressionAttempt=observation_only effectUnverified=1")
+                    }
+                } catch(_: Exception) {
+                    // Diagnostics must never close or fail the media owner.
+                } finally { workerExited() }
+            }, "tvlink-audio-debug-classify")
+            try { classificationWorker!!.start() }
+            catch(_: Exception) { classificationWorker=null;workerExited() }
+        }
+    }
     override fun discardUnstarted() { close();evidence?.close() }
     override fun start() {
         worker=Thread({
@@ -128,9 +227,16 @@ internal class PhoneAudio(private val shell: IShellDiagnostics, private val owne
                             } finally { tcp?.io(false,sentSeq,chunk.first,2);payload.fill(0) }
                         }
                     } finally { chunk.second.fill(0) }
+                    // Classification stays at 100; source admission waits for the first nonzero baseline.
+                    if(seq==100L && classificationOnce != null) runCatching { classifyAfterSent(seq) }
+                    if(sourceAppOpsContext!=null) {
+                        sourceSentAt=android.os.SystemClock.elapsedRealtime()
+                        sourceAppOpsAfterSent(seq,nonzero)
+                    }
                     if(seq%100==0L) {
-                        report(if(nonzero>0) "CAPTURE_SAMPLES_SENT_PHONE_ALSO_PLAYS" else "SILENT_SAMPLES_SENT")
+                        report(if(nonzero>0) { if(sourceAppOpsContext!=null) "CAPTURE_SAMPLES_SENT_EFFECT_UNVERIFIED" else "CAPTURE_SAMPLES_SENT_PHONE_ALSO_PLAYS" } else "SILENT_SAMPLES_SENT")
                         Log.i("TvLinkAudio","sentChunks=$seq nonzeroChunks=$nonzero dropped=${dropped.get()} rmsCumulative=${kotlin.math.sqrt(energy/seq)} pcmMbps=1.536 clock=phone_monotonic timestampBasis=pipe_receipt_not_capture_PTS notAudibleProof=true")
+                        if(sourceAppOpsContext!=null) Log.i("TvLinkAudio","sourceAppOpsPhase=${sourceAppOpsJournal?.status ?: sourceAppOpsStatus} sent=$seq nonzero=$nonzero preDuringPostNumericOnly=true")
                     }
                 }
             } catch(e: Exception) { if(!ended.get()) {
@@ -140,14 +246,24 @@ internal class PhoneAudio(private val shell: IShellDiagnostics, private val owne
             finally {
                 close()
                 Thread.interrupted() // close may interrupt this worker; cleanup must still acknowledge release.
-                cleanupOk.set(runCatching { shell.closeTargetAudioIncarnation(owner,incarnation) }.getOrDefault(false))
+                if(!runCatching { shell.closeTargetAudioIncarnation(owner,incarnation) }.getOrDefault(false)) cleanupOk.set(false)
+                sourceAppOpsJournal?.let { j ->
+                    if(!j.recoverNow()) cleanupOk.set(false)
+                    if(!j.closeAndAwait()) cleanupOk.set(false)
+                    sourceAppOpsStatus="POST_RESTORE_EFFECT_UNVERIFIED"
+                }
                 evidence?.row(90,a=1,b=seq,c=dropped.get());workerExited()
                 offer.erase()
             }
         },"tvlink-audio-send").apply { start() }
     }
     override fun close() {
-        if(!ended.compareAndSet(false,true))return
+        synchronized(sourceAppOpsOnce) {
+            if(!ended.compareAndSet(false,true))return
+            sourceAppOpsOnce.cancel()
+            sourceAppOpsWorker?.interrupt()
+        }
+        classificationOnce?.let { gate -> synchronized(gate) { gate.cancel();classificationWorker?.interrupt() } }
         udp.getAndSet(null)?.close()
         tcpLifecycle.closeSocket { link.getAndSet(null)?.close();runCatching { socket.close() } };runCatching { pipe.getAndSet(null)?.close() }
         synchronized(chunks) { chunks.forEach { it.second.fill(0) };chunks.clear() }

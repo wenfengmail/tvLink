@@ -18,6 +18,12 @@ import java.nio.file.StandardCopyOption
 
 /** Opt-in evidence only: never a credential, launcher, or input channel. */
 internal class SessionDebug private constructor(private val context: Context, private val token: String, private val claim: File, private val videoTcp: Boolean, private val audioNumeric: Boolean, private val audioTcp: Boolean, val audioUdp: Boolean, private val audioReceive: Boolean, val captureGpu: Boolean, val audioAac: Boolean) {
+    var localSuppressionProbe: Boolean = false
+        private set
+    var sourceAppOpsProbe: Boolean = false
+        private set
+    var sourceAudioSession: Boolean = false
+        private set
     private val receiveAdmission=dev.tvlink.protocol.AudioTcpAdmission(true,audioReceive && audioUdp)
     private val audioTcpAdmission=dev.tvlink.protocol.AudioTcpAdmission(true,audioTcp)
     val observeAudioTcp: Boolean get() = audioTcp
@@ -146,6 +152,9 @@ internal class SessionDebug private constructor(private val context: Context, pr
         const val EXTRA = "dev.tvlink.debug.SESSION_RUN"
         const val AUDIO_RECEIVE_EXTRA = "dev.tvlink.debug.AUDIO_RECEIVE"
         const val AUDIO_AAC_EXTRA = "dev.tvlink.debug.AUDIO_AAC"
+        const val LOCAL_SUPPRESSION_PROBE_EXTRA = "dev.tvlink.debug.LOCAL_SUPPRESSION_PROBE"
+        const val SOURCE_APPOPS_PROBE_EXTRA = "dev.tvlink.debug.SOURCE_APPOPS_PROBE"
+        const val SOURCE_AUDIO_SESSION_EXTRA = "dev.tvlink.debug.SOURCE_AUDIO_SESSION"
         const val AUDIO_UDP_EXTRA = "dev.tvlink.debug.AUDIO_UDP"
         const val AUDIO_TCP_EXTRA = "dev.tvlink.debug.AUDIO_TCP"
         const val AUDIO_NUMERIC_EXTRA = "dev.tvlink.debug.AUDIO_NUMERIC"
@@ -163,7 +172,12 @@ internal class SessionDebug private constructor(private val context: Context, pr
             val base = File(context.filesDir, "session-core/claims").directory()
             val claim = File(base, token)
             check(claim.mkdir()) { "Debug run token already used" }
-            return SessionDebug(context, token, claim,intent.getBooleanExtra(VIDEO_TCP_EXTRA,false),intent.getBooleanExtra(AUDIO_NUMERIC_EXTRA,false),intent.getBooleanExtra(AUDIO_TCP_EXTRA,false),intent.getBooleanExtra(AUDIO_UDP_EXTRA,false),intent.getBooleanExtra(AUDIO_RECEIVE_EXTRA,false),intent.getBooleanExtra(CAPTURE_GPU_EXTRA,false),intent.getBooleanExtra(AUDIO_AAC_EXTRA,false))
+            return SessionDebug(context, token, claim,intent.getBooleanExtra(VIDEO_TCP_EXTRA,false),intent.getBooleanExtra(AUDIO_NUMERIC_EXTRA,false),intent.getBooleanExtra(AUDIO_TCP_EXTRA,false),intent.getBooleanExtra(AUDIO_UDP_EXTRA,false),intent.getBooleanExtra(AUDIO_RECEIVE_EXTRA,false),intent.getBooleanExtra(CAPTURE_GPU_EXTRA,false),intent.getBooleanExtra(AUDIO_AAC_EXTRA,false)).also {
+                it.localSuppressionProbe = intent.getBooleanExtra(LOCAL_SUPPRESSION_PROBE_EXTRA, false)
+                it.sourceAppOpsProbe = intent.getBooleanExtra(SOURCE_APPOPS_PROBE_EXTRA, false)
+                it.sourceAudioSession = intent.getBooleanExtra(SOURCE_AUDIO_SESSION_EXTRA, false)
+                check(!(it.sourceAppOpsProbe && it.sourceAudioSession)) { "Conflicting source audio flags" }
+            }
         }
     }
 }

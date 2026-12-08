@@ -2,6 +2,7 @@ package dev.tvlink.phone;
 
 import android.view.Surface;
 import android.os.ParcelFileDescriptor;
+import dev.tvlink.phone.ISourceAppOpsJournal;
 
 interface IShellDiagnostics {
     void destroy() = 16777114;
@@ -29,4 +30,10 @@ interface IShellDiagnostics {
     String launchSourceAttachedAudio(in IBinder owner, in Surface surface) = 21;
     ParcelFileDescriptor openTargetAudioIncarnation(in IBinder owner, in IBinder incarnation) = 22;
     boolean closeTargetAudioIncarnation(in IBinder owner, in IBinder incarnation) = 23;
+    String observeLocalSuppressionCapability(in IBinder owner, in IBinder incarnation) = 24;
+    String observeSourceAppOps(in IBinder owner, in IBinder incarnation, boolean explicitOptIn, boolean newRunClaimed) = 25;
+    String applySourceAppOps(in IBinder owner, in IBinder incarnation, long request, long generation, boolean admitted, long sent, long nonzero, ISourceAppOpsJournal journal) = 26;
+    String recoverSourceAppOps(String record, ISourceAppOpsJournal journal) = 27;
+    String applySourceAudioSession(in IBinder owner, in IBinder incarnation, long request, long generation, long sent, long nonzero, ISourceAppOpsJournal journal) = 28;
+    boolean renewSourceAudioSession(in IBinder owner, in IBinder incarnation, long request, long generation, long sequence) = 29;
 }

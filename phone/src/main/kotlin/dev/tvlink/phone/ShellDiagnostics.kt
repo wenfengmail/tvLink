@@ -58,11 +58,14 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
         val gesture = TargetGesture()
         var audio: TargetAudioCapture? = null
         var audioIncarnation: IBinder? = null
+        var appOpsObserved = false
         var surface: Surface? = null
         var taskId: Int? = null
         @Volatile var acceptingInput = true
         var timingQueries = 0
         var sourceCleanup: SourceCleanupPolicy? = null
+        var sourceDeathCleanup: SourceOwnerDeathCleanupPolicy? = null
+        var sourceLaunchVerified = false
         var sourceCleanupStartedMs = 0L
         var sourceCleanupReceipts = 0
         val sourceCleanupStageReceipts = mutableMapOf<SourceCleanupPolicy.Stage, Int>()
@@ -77,6 +80,249 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
     }
 
     private val audioOwnership=dev.tvlink.protocol.AudioCaptureOwnership<IBinder,TargetAudioCapture>()
+    private val sourceAppOpsLock = Any()
+    @Volatile private var sourceAppOpsLease: SourceAppOpsRuntimeLease.Lease? = null
+    @Volatile private var sourceAppOpsGuard: java.util.concurrent.ScheduledExecutorService? = null
+    private var sourceAppOpsUnlink: (() -> Unit)? = null
+    private var sourceAudioRenew: ((IBinder, IBinder, Long, Long, Long) -> Boolean)? = null
+    private var sourceAudioIdentity: List<Any>? = null
+    private var sourceAudioFirstRenewFailure = false
+    private val sourceAppOpsRetiringGuards=java.util.concurrent.ConcurrentLinkedQueue<java.util.concurrent.ScheduledExecutorService>()
+    private fun retireSourceAppOpsGuard() {
+        sourceAppOpsGuard?.let { it.shutdown();sourceAppOpsRetiringGuards.add(it) }
+        sourceAppOpsGuard=null
+    }
+    private fun awaitSourceAppOpsGuards(timeoutMs: Long): Boolean {
+        val deadline=System.nanoTime()+timeoutMs*1_000_000L
+        for(guard in sourceAppOpsRetiringGuards) {
+            val remaining=(deadline-System.nanoTime()).coerceAtLeast(0)
+            if(!runCatching { guard.awaitTermination(remaining,TimeUnit.NANOSECONDS) }.getOrDefault(false)) return false
+            sourceAppOpsRetiringGuards.remove(guard)
+        }
+        return true
+    }
+    private fun endSourceAppOps(expected: SourceAppOpsRuntimeLease.Lease? = null): Boolean {
+        val identity=Binder.clearCallingIdentity()
+        try { return synchronized(sourceAppOpsLock) {
+        val lease=sourceAppOpsLease ?: return@synchronized true
+        if(expected!=null && expected!==lease) return@synchronized true
+        val result=lease.restore()
+        sourceAudioRenew=null
+        sourceAudioIdentity=null
+        Log.i("TvLinkAudio","sourceAppOps=$result operationHistoryMayRemain=true")
+        val released=result=="RESTORED_READBACK"
+        if(released) sourceAppOpsLease=null
+        retireSourceAppOpsGuard()
+        sourceAppOpsUnlink?.invoke();sourceAppOpsUnlink=null
+        released
+        } } finally { Binder.restoreCallingIdentity(identity) }
+    }
+    private fun scheduleSourceAppOpsEnd() {
+        val lease=sourceAppOpsLease ?: return
+        sourceAppOpsGuard?.let { runCatching { it.execute { endSourceAppOps(lease) } } }
+    }
+    override fun applySourceAppOps(owner: IBinder, incarnation: IBinder, request: Long, generation: Long,
+        admitted: Boolean, sent: Long, nonzero: Long, journal: ISourceAppOpsJournal): String {
+        return startSourceAppOps(owner,incarnation,request,generation,admitted,sent,nonzero,journal,false)
+    }
+    override fun applySourceAudioSession(owner: IBinder, incarnation: IBinder, request: Long, generation: Long,
+        sent: Long, nonzero: Long, journal: ISourceAppOpsJournal): String =
+        startSourceAppOps(owner,incarnation,request,generation,true,sent,nonzero,journal,true)
+
+    override fun renewSourceAudioSession(owner: IBinder, incarnation: IBinder, request: Long, generation: Long, sequence: Long): Boolean {
+        check(BuildConfig.DEBUG && Binder.getCallingUid()==platform.clientUid && Process.myUid()==2000)
+        val identity=Binder.clearCallingIdentity()
+        try { return synchronized(sourceAppOpsLock) {
+            fun rejected(phase: String, error: Throwable? = null) {
+                if(sourceAudioIdentity!=null && !sourceAudioFirstRenewFailure) {
+                    sourceAudioFirstRenewFailure=true
+                    Log.i("TvLinkAudio","FIRST_RENEW_RESULT side=shell phase=$phase seq=$sequence phoneCalled=false errorClass=${error?.javaClass?.simpleName ?: "none"}")
+                }
+            }
+            if(sourceAudioIdentity!=listOf(owner,incarnation,request,generation)) {
+                rejected("identity_tuple");return@synchronized false
+            }
+            val renew=sourceAudioRenew ?: run { rejected("lease_current");return@synchronized false }
+            val ok=try { renew(owner,incarnation,request,generation,sequence) }
+                catch(e: Throwable) { rejected("exception",e);false }
+            if(!ok) endSourceAppOps()
+            ok
+        } } finally { Binder.restoreCallingIdentity(identity) }
+    }
+    private fun startSourceAppOps(owner: IBinder, incarnation: IBinder, request: Long, generation: Long,
+        admitted: Boolean, sent: Long, nonzero: Long, journal: ISourceAppOpsJournal, session: Boolean): String {
+        check(BuildConfig.DEBUG && admitted && SourceAppOpsRuntimeLease.baselineAllowed(sent,nonzero) && request>0 && generation>0 &&
+            Binder.getCallingUid()==platform.clientUid && Process.myUid()==2000)
+        val t=call {
+            val target=owned(owner)
+            check(target.source && target.audioFixture && target.sourceSignature!=null && !target.appOpsObserved)
+            check(owner.isBinderAlive && incarnation.isBinderAlive && target.acceptingInput && target.id>0 && hasTask(target))
+            check(target.sourcePost.live(System.nanoTime()) && target.audio!=null && target.audio===audioOwnership.owned(owner,incarnation))
+            val verified=platform.validate(ComponentName(DebugSourcePolicy.PACKAGE,DebugSourcePolicy.ACTIVITY),false,true)
+            check(verified.uid==target.uid && verified.identity==target.launch && verified.sourceSignature==target.sourceSignature)
+            target.appOpsObserved=true
+            target
+        }
+        val identity=Binder.clearCallingIdentity()
+        try { return synchronized(sourceAppOpsLock) {
+            if(sourceAppOpsLease!=null) return@synchronized "BLOCKED_RECOVERY_PENDING"
+            val android=SourceAppOpsAndroid(platform.context,t.uid)
+            val s=android.read()
+            val captureObservation: ((String) -> Unit)?=if(session) { evidence ->
+                Log.i("TvLinkAudio","SOURCE_CAPTURE phase=pre_apply $evidence")
+            } else null
+            if(!android.captureEligible(captureObservation)) return@synchronized "BLOCKED_PLAYER_CAPTURE_POLICY_OR_UNKNOWN"
+            if(!SourceAppOpsRuntimeLease.originalAllowed(s)) return@synchronized "BLOCKED_ORIGINAL_OR_UID_RULE"
+            val r=SourceAppOpsRuntimeLease.Record(t.uid,s.signature,s.packageMode,s.defaultMode,request,
+                (System.identityHashCode(incarnation).toLong() and 0xffffffffL).coerceAtLeast(1),generation,SystemClock.elapsedRealtime()+8000)
+            val text=SourceAppOpsRecord.encode(r)
+            val port=object: SourceAppOpsRuntimeLease.Port {
+                override fun read()=android.read()
+                override fun write(mode: Int)=android.write(mode)
+                override fun save(record: SourceAppOpsRuntimeLease.Record)=journal.save(text)
+                override fun clear()=journal.clear(text)
+                override fun now()=SystemClock.elapsedRealtime()
+                override fun current(): Boolean {
+                    Binder.restoreCallingIdentity(identity)
+                    try { return call { current===t && owner.isBinderAlive && incarnation.isBinderAlive &&
+                        t.acceptingInput && hasTask(t) && t.audio!=null && t.audio===audioOwnership.owned(owner,incarnation) &&
+                        t.audioIncarnation==incarnation && t.sourcePost.live(System.nanoTime()) } }
+                    finally { Binder.clearCallingIdentity() }
+                }
+            }
+            val lease=SourceAppOpsRuntimeLease.Lease(r,port)
+            sourceAppOpsLease=lease
+            val guard=java.util.concurrent.ScheduledThreadPoolExecutor(1,
+                java.util.concurrent.ThreadFactory { run -> Thread(run,"tvlink-appops-shell-guard") }).apply {
+                removeOnCancelPolicy=true
+                setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
+            }
+            sourceAppOpsGuard=guard
+            val renewal=if(session) SourceAudioSessionPolicy(r.deadline-8000) else null
+            val death=IBinder.DeathRecipient { scheduleSourceAppOpsEnd() }
+            owner.linkToDeath(death,0);incarnation.linkToDeath(death,0)
+            sourceAppOpsUnlink={ runCatching { owner.unlinkToDeath(death,0) };runCatching { incarnation.unlinkToDeath(death,0) };Unit }
+            fun schedule(deadline: Long) {
+                guard.schedule({
+                    synchronized(sourceAppOpsLock) {
+                        if(sourceAppOpsLease===lease) {
+                            if(renewal!=null && !renewal.expired(SystemClock.elapsedRealtime())) {
+                                if(!runCatching { schedule(renewal.deadline) }.isSuccess) endSourceAppOps(lease)
+                            }
+                            else endSourceAppOps(lease)
+                        }
+                    }
+                },(deadline-SystemClock.elapsedRealtime()).coerceAtLeast(0),TimeUnit.MILLISECONDS)
+            }
+            schedule(r.deadline)
+            val result=lease.apply()
+            if(renewal!=null && result=="APPLIED_CAPTURE_EFFECT_UNVERIFIED") {
+                sourceAudioIdentity=listOf(owner,incarnation,request,generation)
+                sourceAudioFirstRenewFailure=false
+                var captureRenewObserved=false
+                sourceAudioRenew={ o,i,q,g,seq ->
+                    val observeCapture=!captureRenewObserved
+                    captureRenewObserved=true
+                    val now=SystemClock.elapsedRealtime()
+                    val values=linkedMapOf<String,Any>("phoneCalled" to false,"phoneReturned" to -1,"policyAccepted" to -1,
+                        "identity_tuple" to -1,"lease_current" to -1,"port_current" to -1,"player_capture_eligible" to -1,
+                        "targetCurrent" to -1,"ownerAlive" to -1,"incarnationAlive" to -1,"acceptingInput" to -1,
+                        "taskCurrent" to -1,"audioPresent" to -1,"audioOwnership" to -1,"audioIncarnation" to -1,"sourcePostLive" to -1)
+                    var phase="identity_tuple"
+                    var error: Throwable?=null
+                    fun checked(name: String, block: () -> Boolean): Boolean {
+                        phase=name
+                        return block().also { values[name]=it }
+                    }
+                    // Identical port.current guard/order, observed only in this claimed Debug session.
+                    fun renewCurrent(): Boolean {
+                        Binder.restoreCallingIdentity(identity)
+                        try { return call {
+                            checked("targetCurrent") { current===t } && checked("ownerAlive") { owner.isBinderAlive } &&
+                            checked("incarnationAlive") { incarnation.isBinderAlive } && checked("acceptingInput") { t.acceptingInput } &&
+                            checked("taskCurrent") { hasTask(t) } && checked("audioPresent") { t.audio!=null } &&
+                            checked("audioOwnership") { t.audio===audioOwnership.owned(owner,incarnation) } &&
+                            checked("audioIncarnation") { t.audioIncarnation==incarnation } && checked("sourcePostLive") { t.sourcePost.live(System.nanoTime()) }
+                        } } finally { Binder.clearCallingIdentity() }
+                    }
+                    val numbers=renewal.numbers(now,seq)
+                    val ok=try {
+                        val valid=checked("identity_tuple") { o==owner && i==incarnation && q==request && g==generation } &&
+                            checked("lease_current") { sourceAppOpsLease===lease } && checked("port_current") { renewCurrent() }
+                        phase="snapshot_read"
+                        val snapshot=android.read()
+                        values["complete"]=snapshot.complete;values["uidMatch"]=snapshot.uid==r.uid
+                        values["signatureMatch"]=snapshot.signature==r.signature
+                        values["packageMode"]=snapshot.packageMode ?: -1;values["uidMode"]=snapshot.uidMode ?: -1;values["defaultMode"]=snapshot.defaultMode
+                        val expected=checked("mode_uid_signature_complete") { SourceAppOpsRuntimeLease.safe(snapshot) && snapshot.uid==r.uid && snapshot.signature==r.signature && snapshot.packageMode==1 }
+                        val capture=valid && expected && checked("player_capture_eligible") {
+                            android.sourceSessionCaptureEligible(if(observeCapture) { evidence ->
+                                Log.i("TvLinkAudio","SOURCE_SESSION_CAPTURE phase=first_renew $evidence")
+                            } else null)
+                        }
+                        values["policyAccepted"]=renewal.accepts(now,seq,valid && expected && capture)
+                        phase=if(!valid) values.entries.first { it.value==false && it.key!="phoneCalled" }.key else if(!expected) "mode_uid_signature_complete" else if(!capture) "player_capture_eligible" else "policy_seq_time"
+                        renewal.commit(now,seq,valid && expected && capture, { SystemClock.elapsedRealtime() }) { next ->
+                            try {
+                            phase="phone_binder";values["phoneCalled"]=true
+                            val phone=try { journal.renew(text,seq,now,next) } catch(e: Exception) { error=e;throw e }
+                            values["phoneReturned"]=phone
+                            if(!phone) false
+                            else if(!checked("shell_commit_deadline") { SystemClock.elapsedRealtime()<renewal.deadline }) false
+                            else if(!checked("shell_post_port") { renewCurrent() }) false
+                            else {
+                                phase="shell_post_read"
+                                val post=android.read()
+                                checked("shell_postcheck") { SourceAppOpsRuntimeLease.safe(post) && post.uid==r.uid && post.signature==r.signature && post.packageMode==1 }
+                            }
+                            } catch(e: Exception) { error=e;throw e }
+                        }.also { if(!it && phase=="shell_postcheck" && values[phase]==true) phase="shell_policy_commit_deadline" }
+                    } catch(e: Throwable) { error=e;throw e }
+                    finally {
+                        if(error!=null && !sourceAudioFirstRenewFailure) {
+                            sourceAudioFirstRenewFailure=true
+                            Log.i("TvLinkAudio","FIRST_RENEW_RESULT side=shell phase=$phase $numbers ${values.entries.joinToString(" ") { "${it.key}=${it.value}" }} errorClass=${error?.javaClass?.simpleName}")
+                        }
+                    }
+                    if(!ok && !sourceAudioFirstRenewFailure) {
+                        sourceAudioFirstRenewFailure=true
+                        Log.i("TvLinkAudio","FIRST_RENEW_RESULT side=shell phase=$phase $numbers ${values.entries.joinToString(" ") { "${it.key}=${it.value}" }} errorClass=none")
+                    }
+                    ok
+                }
+            }
+            if(result!="APPLIED_CAPTURE_EFFECT_UNVERIFIED") endSourceAppOps()
+            result
+        } } catch(_: Exception) { scheduleSourceAppOpsEnd();return "RECOVERY_PENDING_API_UNKNOWN" }
+        finally { Binder.restoreCallingIdentity(identity) }
+    }
+    override fun recoverSourceAppOps(record: String, journal: ISourceAppOpsJournal): String {
+        check(BuildConfig.DEBUG && Binder.getCallingUid()==platform.clientUid && Process.myUid()==2000)
+        val r=SourceAppOpsRecord.decode(record)
+        val identity=Binder.clearCallingIdentity()
+        try { return synchronized(sourceAppOpsLock) {
+            if(sourceAppOpsLease?.let { SourceAppOpsRecord.encode(it.record)!=record }==true)
+                return@synchronized "RECOVERY_PENDING_DIFFERENT_ACTIVE_OWNER"
+            val android=SourceAppOpsAndroid(platform.context,r.uid)
+            val port=object: SourceAppOpsRuntimeLease.Port {
+                override fun read()=android.read()
+                override fun write(mode: Int)=android.write(mode)
+                override fun save(record: SourceAppOpsRuntimeLease.Record)=false
+                override fun clear()=journal.clear(record)
+                override fun now()=SystemClock.elapsedRealtime()
+                override fun current()=false
+            }
+            val result=SourceAppOpsRuntimeLease.recover(r,port)
+            if(result=="RESTORED_READBACK") {
+                sourceAudioRenew=null
+                sourceAudioIdentity=null
+                sourceAppOpsLease=null;retireSourceAppOpsGuard()
+                sourceAppOpsUnlink?.invoke();sourceAppOpsUnlink=null
+            }
+            result
+        } } catch(_: Exception) { return "RECOVERY_PENDING_API_UNKNOWN" }
+        finally { Binder.restoreCallingIdentity(identity) }
+    }
 
     override fun runtimeUid(): Int = call { Process.myUid() }
 
@@ -109,14 +355,68 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
     }
     override fun closeTargetAudio(owner: IBinder) { closeTargetAudioIncarnation(owner, owner) }
     override fun closeTargetAudioIncarnation(owner: IBinder, incarnation: IBinder): Boolean {
-        val capture=call { audioOwnership.owned(owner,incarnation) } ?: return true
+        val capture=call { audioOwnership.owned(owner,incarnation) }
+        val restored=if(sourceAppOpsLease!=null && call { current?.owner==owner && current?.audioIncarnation==incarnation }) endSourceAppOps() else true
+        if(capture==null) return restored && awaitSourceAppOpsGuards(400)
         // No target/control lock across stop, unregister or worker join.
         val ok=capture.closeAndAwait()
         if(ok) call { audioOwnership.released(capture,true); current?.takeIf { it.owner==owner && it.audio===capture && it.audioIncarnation==incarnation }?.let { it.audio=null;it.audioIncarnation=null } }
-        return ok
+        return ok && restored && awaitSourceAppOpsGuards(400)
     }
 
     private val wifiReadLock = Any()
+
+    override fun observeLocalSuppressionCapability(owner: IBinder, incarnation: IBinder): String {
+        check(BuildConfig.DEBUG && Binder.getCallingUid() == platform.clientUid && Process.myUid() == SHELL_UID)
+        val t = call {
+            val t = owned(owner)
+            check(owner.isBinderAlive && incarnation.isBinderAlive && t.acceptingInput && hasTask(t) && t.id > 0)
+            check(t.audio != null && t.audio === audioOwnership.owned(owner, incarnation) && t.audioIncarnation == incarnation)
+            t
+        }
+        val identity = Binder.clearCallingIdentity()
+        val observation = try { LocalSuppressionCapabilityProbe.observe(platform.context, t.uid) }
+            finally { Binder.restoreCallingIdentity(identity) }
+        return call {
+            if (current !== t || !owner.isBinderAlive || !incarnation.isBinderAlive || !t.acceptingInput ||
+                t.audio == null || t.audio !== audioOwnership.owned(owner, incarnation) || t.audioIncarnation != incarnation)
+                "UNSUPPORTED_STALE_AUDIO_OWNER"
+            else observation
+        }
+    }
+    // Separate opt-in read endpoint. Never called by the normal audio/video path.
+    override fun observeSourceAppOps(owner: IBinder, incarnation: IBinder,
+        explicitOptIn: Boolean, newRunClaimed: Boolean): String {
+        check(BuildConfig.DEBUG && explicitOptIn && newRunClaimed &&
+            Binder.getCallingUid() == platform.clientUid && Process.myUid() == SHELL_UID)
+        val t = call {
+            val t = owned(owner)
+            check(t.source && t.audioFixture && owner.isBinderAlive && incarnation.isBinderAlive &&
+                t.acceptingInput && t.id > 0 && hasTask(t) && t.sourcePost.live(System.nanoTime()))
+            check(t.audio != null && t.audio === audioOwnership.owned(owner, incarnation) && t.audioIncarnation == incarnation)
+            val verified = platform.validate(ComponentName(DebugSourcePolicy.PACKAGE, DebugSourcePolicy.ACTIVITY), false, true)
+            check(verified.uid == t.uid && verified.identity == t.launch && t.sourceSignature != null &&
+                verified.sourceSignature == t.sourceSignature)
+            check(!t.appOpsObserved)
+            t.appOpsObserved = true
+            t
+        }
+        val identity = Binder.clearCallingIdentity()
+        val result = try { AppOpsPlaybackReadProbe.observe(platform.context, t.uid) }
+            finally { Binder.restoreCallingIdentity(identity) }
+        return call {
+            if (current !== t || !owner.isBinderAlive || !incarnation.isBinderAlive || !t.acceptingInput ||
+                !hasTask(t) || t.audio == null || t.audio !== audioOwnership.owned(owner, incarnation) ||
+                t.audioIncarnation != incarnation) "APPOPS_READ_STALE writeEnabled=false"
+            else {
+                val verified = runCatching { platform.validate(ComponentName(DebugSourcePolicy.PACKAGE,
+                    DebugSourcePolicy.ACTIVITY), false, true) }.getOrNull()
+                if (verified == null || verified.uid != t.uid || verified.identity != t.launch ||
+                    verified.sourceSignature != t.sourceSignature) "APPOPS_READ_IDENTITY_CHANGED writeEnabled=false"
+                else result
+            }
+        }
+    }
     private var lastWifiRead = -500L
 
     override fun wifiLinkSnapshot(): String {
@@ -189,8 +489,9 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
                         val vd = platform.newDisplay(surface)
                         try {
                             val death = IBinder.DeathRecipient { main.post {
-                                if (current?.owner == owner) runCatching { clear() }
+                                target.get()?.let { held -> if (current === held) runCatching { clear() }
                                     .onFailure { Log.w(TAG, "source owner death cleanup blocked", it) }
+                                }
                             } }
                             Target(owner, death, vd, launch.identity, launch.uid, before, false, true, launch.sourceSignature, audioFixture).also {
                                 target.set(it)
@@ -313,10 +614,15 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
         check(owner.isBinderAlive) { "Invalid owner" }
         val (launch, before) = checkLaunchScope(component, diagnostic, source)
         val vd = platform.newDisplay()
+        val held = java.util.concurrent.atomic.AtomicReference<Target?>()
         val death = IBinder.DeathRecipient { main.post {
-            if (current?.owner == owner) runCatching { clear() }.onFailure { Log.w(TAG, "owner death cleanup blocked", it) }
+            if (source) {
+                held.get()?.let { t -> if (current === t) runCatching { clear() }
+                    .onFailure { Log.w(TAG, "source owner death cleanup blocked", it) } }
+            } else if (current?.owner == owner) runCatching { clear() }.onFailure { Log.w(TAG, "owner death cleanup blocked", it) }
         } }
         val t = Target(owner, death, vd, launch.identity, launch.uid, before, diagnostic, source, launch.sourceSignature)
+        held.set(t)
         current = t
         try {
             owner.linkToDeath(death, 0)
@@ -384,6 +690,7 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
         }
         t.taskId = task.id
         check(platform.preserves(t.launch.packageName, t.before)) { "Pre-existing target task changed" }
+        if (source) t.sourceLaunchVerified = true
         Log.i(TAG, "scope=${t.scope()} verified display=${t.id} task=${task.id} base=${task.base} orig=${task.original} real=${task.real} existing=${t.before.packages}")
         return t.id
     }
@@ -468,6 +775,30 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
 
     override fun destroy() {
         check(Binder.getCallingUid() == SHELL_UID) { "Only Shizuku Shell can destroy this service" }
+        val sourceTarget = current?.takeIf { it.source }
+        if (sourceTarget != null) {
+            val lease = sourceAppOpsLease
+            // Restore outcome does not gate removal of an owned source picture. Never wait on main.
+            main.post {
+                if (current !== sourceTarget) return@post
+                runCatching { clear() }.onSuccess {
+                    Thread({
+                        val restored = runCatching { (lease == null || endSourceAppOps(lease)) && awaitSourceAppOpsGuards(2000) }.getOrDefault(false)
+                        Log.i(TAG, "sourceDestroy displayCleanup=success audioRestore=${if (restored) "success" else "pending"}")
+                        if (restored) main.post {
+                            // Restore may finish after a replacement request has arrived.
+                            if (current == null && sourceAppOpsLease == null) exitProcess(0)
+                            else Log.i(TAG, "sourceDestroy exitDeferred=replacement_or_pending_lease")
+                        }
+                    }, "tvlink-source-destroy").start()
+                }.onFailure { Log.w(TAG, "source destroy displayCleanup=failed", it) }
+            }
+            return
+        }
+        if(sourceAppOpsLease!=null) {
+            Thread({ if(endSourceAppOps() && awaitSourceAppOpsGuards(2000)) main.post { runCatching { clear() }.onSuccess { exitProcess(0) } } },"tvlink-appops-destroy").start()
+            return
+        }
         main.post {
             runCatching { clear() }.onSuccess { exitProcess(0) }.onFailure { Log.w(TAG, "service cleanup blocked", it) }
         }
@@ -490,6 +821,7 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
     private fun owned(owner: IBinder): Target = checkNotNull(current?.takeIf { it.owner == owner })
 
     private fun disableInput(t: Target) {
+        scheduleSourceAppOpsEnd()
         t.audio?.close();t.audio=null
         t.sourcePost.close()
         t.acceptingInput = false
@@ -559,7 +891,8 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
         val snapshot = platform.snapshot(DebugSourcePolicy.PACKAGE, sourceCleanup = true)
         val state = SourceCleanupPolicy.Snapshot(snapshot.sourceCleanupTasks, current === t,
             t.owner.isBinderAlive, platform.context.packageManager.getPackageUid(DebugSourcePolicy.PACKAGE, 0),
-            platform.preservesSnapshot(snapshot, t.before))
+            platform.preservesSnapshot(snapshot, t.before) &&
+                (t.sourceDeathCleanup == null || snapshot.ids.containsAll(t.before.ids)))
         return snapshot to state
     }
 
@@ -587,7 +920,13 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
             sourceCleanupReceipt(t, stage, SourceCleanupPolicy.Result.SNAPSHOT_FAILED, failure = true)
             throw e
         }
-        val result = checkNotNull(t.sourceCleanup).evaluate(stage, state, SystemClock.elapsedRealtime())
+        val result = t.sourceDeathCleanup?.let { policy ->
+            val verified = runCatching { platform.validate(ComponentName(DebugSourcePolicy.PACKAGE,
+                DebugSourcePolicy.ACTIVITY), false, true) }.getOrNull()
+            policy.evaluate(stage, state, t.sourceSignature != null &&
+                verified?.sourceSignature == t.sourceSignature && verified?.identity == t.launch &&
+                verified?.uid == t.uid, SystemClock.elapsedRealtime())
+        } ?: checkNotNull(t.sourceCleanup).evaluate(stage, state, SystemClock.elapsedRealtime())
         val allowed = result in setOf(SourceCleanupPolicy.Result.LIVE, SourceCleanupPolicy.Result.EMPTY,
             SourceCleanupPolicy.Result.TRANSITION)
         sourceCleanupReceipt(t, stage, result, state, failure = !allowed)
@@ -620,6 +959,10 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
     }
 
     private fun clearSource(t: Target) {
+        if (!t.owner.isBinderAlive || t.sourceDeathCleanup != null) {
+            clearDeadSource(t)
+            return
+        }
         check(!t.sourceCleanupFirstFailure) { "Source cleanup first failure latched; cleanup incomplete" }
         if (!t.sourceDisplayReleased) {
             try { detach(t) } catch (e: Exception) {
@@ -653,6 +996,54 @@ class ShellDiagnostics : IShellDiagnostics.Stub() {
         runCatching { t.owner.unlinkToDeath(t.death, 0) }
         Log.i(TAG, "scope=NATIVE_SOURCE_ONLY released display=${t.id} task=${t.taskId} " +
             "preexistingCount=${t.before.packages.size} displayGone=true targetGone=true preexistingPreserved=true")
+    }
+
+    /** Only invoked on the already-bound target handler, not through sourceCall/Binder dispatch. */
+    private fun clearDeadSource(t: Target) {
+        check(current === t)
+        // Failures in AppOps restoration are reported by its existing independent guard.
+        t.acceptingInput = false
+        t.sourcePost.close()
+        disableInput(t)
+        Log.i(TAG, "sourceOwnerDeath display=${t.id} task=${t.taskId} inputRevoked=true audioClosed=true audioRestore=${if (sourceAppOpsLease == null) "no_pending_lease" else "pending"}")
+        check(!t.sourceCleanupFirstFailure) { "Source cleanup first failure retained" }
+        if (t.sourceDeathCleanup == null) {
+            // A death during an existing normal detach does not renew its 1.5s budget.
+            if (t.sourceCleanup == null) t.sourceCleanupStartedMs = SystemClock.elapsedRealtime()
+            t.sourceDeathCleanup = SourceOwnerDeathCleanupPolicy(SourceCleanupPolicy.Scope(BuildConfig.DEBUG,
+                t.source, t.sourceLaunchVerified, t.uid, t.uid, t.id, t.taskId ?: -1, t.launch.root, t.before.ids),
+                t.sourceCleanupStartedMs)
+            sourceCleanupDecision(t, SourceCleanupPolicy.Stage.PRE_DETACH_TASKS)
+        }
+        if (!t.sourceDisplayReleased) {
+            try {
+                t.vd.surface = null
+                t.surface?.release(); t.surface = null
+            } catch (e: Exception) {
+                t.sourceDeathCleanup?.failure(SourceCleanupPolicy.Result.DETACH_FAILED)
+                sourceCleanupReceipt(t, SourceCleanupPolicy.Stage.POST_DETACH_TASKS,
+                    SourceCleanupPolicy.Result.DETACH_FAILED, failure = true)
+                throw e
+            }
+            sourceCleanupDecision(t, SourceCleanupPolicy.Stage.POST_DETACH_TASKS)
+            sourceCleanupDecision(t, SourceCleanupPolicy.Stage.RELEASE)
+            try { t.vd.release(); t.sourceDisplayReleased = true } catch (e: Exception) {
+                t.sourceDeathCleanup?.failure(SourceCleanupPolicy.Result.RELEASE_FAILED)
+                sourceCleanupReceipt(t, SourceCleanupPolicy.Stage.RELEASE,
+                    SourceCleanupPolicy.Result.RELEASE_FAILED, failure = true)
+                throw e
+            }
+            sourceCleanupReceipt(t, SourceCleanupPolicy.Stage.RELEASE, SourceCleanupPolicy.Result.RELEASED)
+        }
+        while (true) {
+            val (snapshot, result) = sourceCleanupDecision(t, SourceCleanupPolicy.Stage.RESIDENCY)
+            if (result == SourceCleanupPolicy.Result.EMPTY && !platform.displayExists(t.id) && t.taskId !in snapshot.ids) break
+            awaitSourceCleanup(t, SourceCleanupPolicy.Stage.RESIDENCY)
+        }
+        check(current === t)
+        current = null
+        runCatching { t.owner.unlinkToDeath(t.death, 0) }
+        Log.i(TAG, "sourceOwnerDeath displayCleanup=success display=${t.id} task=${t.taskId} displayGone=true targetGone=true preexistingPreserved=true")
     }
 
     /** Not exposed through AIDL/UI and never called automatically. Main must separately review any

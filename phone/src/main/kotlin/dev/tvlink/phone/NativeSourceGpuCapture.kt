@@ -24,9 +24,12 @@ internal class NativeSourceGpuCapture(
     files: File, private val request: Long, private val input: Surface,
     private val current: () -> Boolean, private val sourceLive: () -> Boolean,
     private val nativeSource: Boolean = true,
+    diagnostics: Boolean = false,
     private val onFailure: (Throwable) -> Unit,
 ) {
-    val directory = File(files, "capturegpu/run-${UUID.randomUUID()}").apply { check(mkdirs()) }
+    private val directory = CapturePathPolicy.optionalDiagnostics(diagnostics) {
+        File(files, "capturegpu/run-${UUID.randomUUID()}").apply { check(mkdirs()) }
+    }
     private val gpuOwner = GpuThreadOwner()
     private val state = GpuCaptureState(request, nativeSource)
     private val pacer = CapturePacer(request)
@@ -73,18 +76,22 @@ internal class NativeSourceGpuCapture(
         .put("evidence", "SurfaceTexture_timestamp_and_GPU_swap_not_source_frameid_or_TV_panel")
         .put("default_width", 1920).put("default_height", 1080).put("recordable", true)
     @Volatile private var writerFailed = false
-    private val journal = NumericJournal(61, 64_000, 2048, onFailure = {
+    private val journal = CapturePathPolicy.optionalDiagnostics(directory != null) {
+        NumericJournal(61, 64_000, 2048, onFailure = {
         writerFailed = true
         runCatching { File(directory, "writer-failure.txt").writeText(it.javaClass.simpleName) }
-    }) { File(directory, "gpu.v1.bin").outputStream() }
-    private val timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+    }) { File(checkNotNull(directory), "gpu.v1.bin").outputStream() }
+    }
+    private val timer = CapturePathPolicy.optionalDiagnostics(journal != null) {
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "tvlink-gpu-journal-bound").apply { isDaemon = true }
+    }
     }
     private val sealed = AtomicBoolean()
     private val listener = SurfaceTexture.OnFrameAvailableListener {
         val ns = System.nanoTime()
         val result = state.callback(request, ns)
-        journal.record(1, ns, request, state.sequence, result.ordinal.toLong())
+        journal?.record(1, ns, request, state.sequence, result.ordinal.toLong())
         if (result == GpuCaptureState.Callback.SCHEDULE && !handler.post(drawFrame)) fail(IllegalStateException("GPU dispatch rejected"))
     }
     private val drawFrame = object : Runnable {
@@ -101,26 +108,26 @@ internal class NativeSourceGpuCapture(
                 val updateEnd = System.nanoTime()
                 val timestamp = checkNotNull(texture).timestamp
                 checkNotNull(texture).getTransformMatrix(transform)
-                journal.record(2, updateEnd, seq, timestamp, updateStart, receipt, width.toLong(), height.toLong())
+                journal?.record(2, updateEnd, seq, timestamp, updateStart, receipt, width.toLong(), height.toLong())
                 // Preparation latches may draw only after an actual encoder-owner observation.
                 if (codecStarted && !preparing) check(sourceLive()) { "Capture target terminal/heartbeat/owner lost" }
                 val decision = state.frame(request, timestamp, updateEnd, width, height)
-                journal.record(3, System.nanoTime(), seq, timestamp, decision.ordinal.toLong(),
+                journal?.record(3, System.nanoTime(), seq, timestamp, decision.ordinal.toLong(),
                     state.sourceDecision.ordinal.toLong(), state.capturedUnique, state.rejected)
                 val eligible = decision == GpuCaptureState.Frame.ACCEPT || decision == GpuCaptureState.Frame.PREPARE
                 val ownerLive = sourceLive()
                 if (eligible && !ownerLive) {
                     snapshotRejected++
-                    journal.record(11, System.nanoTime(), seq, timestamp, decision.ordinal.toLong(), snapshotRejected)
+                    journal?.record(11, System.nanoTime(), seq, timestamp, decision.ordinal.toLong(), snapshotRejected)
                 }
                 if (eligible && ownerLive) {
                     check(pacer.offer(request, seq, timestamp, updateEnd)) { "GPU pacer candidate rejected" }
                     pendingSequence = seq; pendingTimestamp = timestamp
-                    journal.record(7, System.nanoTime(), seq, timestamp, pacer.replaced, pacer.rejected, pacer.submitted, updateEnd)
+                    journal?.record(7, System.nanoTime(), seq, timestamp, pacer.replaced, pacer.rejected, pacer.submitted, updateEnd)
                     scheduleTick()
                 } else {
                     pacer.discard()
-                    journal.record(9, System.nanoTime(), seq, timestamp, pacer.discarded, decision.ordinal.toLong())
+                    journal?.record(9, System.nanoTime(), seq, timestamp, pacer.discarded, decision.ordinal.toLong())
                 }
                 if (state.finish() && !handler.post(this)) error("GPU reschedule rejected")
             } catch (e: Exception) { if (!cancelled.get()) fail(e); cleanupOnOwner() }
@@ -161,16 +168,16 @@ internal class NativeSourceGpuCapture(
                     GLES20.glEnableVertexAttribArray(position); GLES20.glEnableVertexAttribArray(uv)
                     GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                     check(GLES20.glGetError() == GLES20.GL_NO_ERROR) { "GPU draw failed" }
-                    journal.record(4, System.nanoTime(), candidate.sequence, candidate.timestampNs, drawStart, width.toLong(), height.toLong(), 1)
+                    journal?.record(4, System.nanoTime(), candidate.sequence, candidate.timestampNs, drawStart, width.toLong(), height.toLong(), 1)
                     if (cancelled.get() || !current() || !sourceLive()) return@Runnable
                     val swapStart = System.nanoTime()
                     check(EGLExt.eglPresentationTimeANDROID(display, window, candidate.timestampNs))
                     val success = EGL14.eglSwapBuffers(display, window)
-                    journal.record(5, System.nanoTime(), candidate.sequence, candidate.timestampNs, swapStart, if (success) 1 else 0, width.toLong(), height.toLong())
+                    journal?.record(5, System.nanoTime(), candidate.sequence, candidate.timestampNs, swapStart, if (success) 1 else 0, width.toLong(), height.toLong())
                     check(success) { "GPU native swap failed" }
                     swaps++
 
-                    journal.record(8, System.nanoTime(), candidate.sequence, candidate.timestampNs,
+                    journal?.record(8, System.nanoTime(), candidate.sequence, candidate.timestampNs,
                         now, pacer.replaced, pacer.rejected, pacer.submitted)
                 }
                 scheduleTick()
@@ -180,7 +187,7 @@ internal class NativeSourceGpuCapture(
 
     init {
         save()
-        timer.schedule({ sealJournal() }, 75, TimeUnit.SECONDS)
+        timer?.schedule({ sealJournal() }, 75, TimeUnit.SECONDS)
         check(handler.post {
             try { initialize() } catch (e: Exception) { if (!cancelled.get()) fail(e); cleanupOnOwner() }
             finally { ready.countDown() }
@@ -206,7 +213,7 @@ internal class NativeSourceGpuCapture(
         check(!cancelled.get() && current() && state.prepare(request))
         preparing = true; codecStarted = true
         synchronized(metadata) { metadata.put("encoder_start_return_ns", encoderStartReturnNs).put("prepare_ns", System.nanoTime()); save() }
-        journal.record(10, System.nanoTime(), request, 1)
+        journal?.record(10, System.nanoTime(), request, 1)
     }
 
     fun correlate(captureRun: String, sourceBoundary: LongArray) {
@@ -230,7 +237,7 @@ internal class NativeSourceGpuCapture(
             save()
         }
         preparing = false; codecStarted = true
-        journal.record(10, System.nanoTime(), request, 2, state.sequence, pacer.discarded)
+        journal?.record(10, System.nanoTime(), request, 2, state.sequence, pacer.discarded)
         // No draw is posted here. A new captured callback must supply the next timestamp.
     }
 
@@ -242,7 +249,7 @@ internal class NativeSourceGpuCapture(
     }
 
     fun cancel() {
-        if (cancelled.compareAndSet(false,true)) journal.record(10, System.nanoTime(), request, 3, state.sequence, pacer.discarded)
+        if (cancelled.compareAndSet(false,true)) journal?.record(10, System.nanoTime(), request, 3, state.sequence, pacer.discarded)
         preparing = false; codecStarted = false; state.cancel(); pacer.cancel()
     }
 
@@ -367,12 +374,14 @@ internal class NativeSourceGpuCapture(
     }
 
     private fun save() = synchronized(metadata) {
+        if (directory == null) return@synchronized
         runCatching { File(directory,"metadata.json").writeText(metadata.toString(2)+"\n") }
             .onFailure { metadata.put("metadata_write_failure",it.javaClass.simpleName) }
         Unit
     }
     private fun sealJournal() {
         if (!sealed.compareAndSet(false,true)) return
+        val journal = journal ?: return
         val ns = System.nanoTime()
         val totals = state.totals()
         journal.record(6,ns,request,totals[0],totals[1],totals[2],totals[3],totals[4])
@@ -383,7 +392,7 @@ internal class NativeSourceGpuCapture(
             .put("pacer_submitted",pacer.submitted).put("pacer_cancelled",pacer.cancelledCandidates)
             .put("pacer_discarded",pacer.discarded)
             .put("writer_closed",writerClosed).put("writer_failed",writerFailed); save() }
-        timer.shutdown()
+        timer?.shutdown()
     }
 
     companion object {
